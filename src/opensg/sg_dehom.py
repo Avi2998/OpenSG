@@ -528,6 +528,9 @@ def dehom_solid(sg, n_model, refined, homo, cases):
     C_ess, temp_ess, k_ess = material_arrays(sg, n_model)
     points = np.array(sg.nodes, float)[:, :n_sg]
     k_curv = beam_curvature(sg, n_model, refined, points)
+    if k_curv is not None and refined:
+        raise InputError("the curved refined (Timoshenko) section has no dehomogenization yet: give refined: 0 to "
+                         "recover the local fields")
     kc = None if k_curv is None else jnp.asarray(k_curv)
     report = detect_periodicity(points, type_groups(sg.cells), macro_axes(n_model, n_sg), 3,
                                 sg.aperiodic, verbose=False)

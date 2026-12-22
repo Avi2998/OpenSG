@@ -369,7 +369,7 @@ YAML_KEYS = (
     ("top", "dim", "int", "from the node spread", "", "1|2|3", "SG dimension of a msg: solid SG"),
     ("top", "curvature", "numbers", "0 0 0", "1/length", "3 values",
      "initial twist k1 and curvatures k2 k3 of the beam reference line (the SG origin), msg: solid 2-D beam SG, "
-     "classical model, k1 = 0"),
+     "k1 = 0; refined 1 gives the curved Timoshenko law (elastic, no dehomogenization yet)"),
     ("top", "analysis", "any", "none", "", "", "kept in the header, no route reads it"),
     ("top", "nodes", "mesh", "required", "length", "", "node coordinates, one row of 1 to 3 numbers per node"),
     ("top", "cells", "mesh", "cells or elements", "", "", "elements, 0-based node numbers in gmsh order"),

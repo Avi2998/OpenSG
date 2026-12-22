@@ -11,6 +11,12 @@
 
 ### Added
 
+- Curved Timoshenko law of a 2D solid beam section (`curvature` with `refined: 1`): the exact central solution of a
+  bar of constant curvature, the warping per resultant from one sparse solve with the full section operators
+  (`sg_assembly.operator_matrix`, `sg_constitutive.curved_timoshenko`), the law the inverse of the energy compliance.
+  It equals the prismatic Timoshenko law at $k = 0$ (1e-12), Golovin's exact curved bar in-plane (energy 1e-4, the
+  section mesh) and a 3D ring sector on the same section operators in both blocks (1e-5). Thermal terms and the
+  dehomogenization are refused for now.
 - Tapered (aperiodic) shell surface segments for the beam law: `homo_shell` solves each end as a short periodic strip
   of the segment's elements (`sg_mesh.segment_end_strips`), prescribes its $V_0$ and $V_1$ on the end nodes and hands
   over the end drilling multipliers. A prismatic segment gives the periodic law on both routes (+-45 tube 3e-14). On

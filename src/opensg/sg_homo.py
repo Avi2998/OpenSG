@@ -12,9 +12,9 @@ import numpy as np
 import scipy.sparse as sp
 import jax.numpy as jnp
 
-from opensg.sg_assembly import (conduction_system, gamma_l_columns, shell_C_ess, shell_system, shell_system_columns,
+from opensg.sg_assembly import (conduction_system, gamma_l_columns, operator_matrix, shell_C_ess, shell_system, shell_system_columns,
                                 solid_system, thermal_columns)
-from opensg.sg_constitutive import (_STRAIN_LENGTH, classical,conductivity_law, mass_law, rm_first_order_rhs, rm_H_blocks,
+from opensg.sg_constitutive import (_STRAIN_LENGTH, classical, curved_timoshenko,conductivity_law, mass_law, rm_first_order_rhs, rm_H_blocks,
                                     rm_plate_law, scale_back, tapered_timoshenko, thermal_entries, timoshenko,
                                     timoshenko_from_blocks, timoshenko_rhs, unit_scale)
 from opensg.sg_constraints import (boundary_values, detect_periodicity, dirichlet_lift, expand_columns, macro_axes,
@@ -73,7 +73,7 @@ def beam_curvature(sg, n_model, refined, points=None):
     n_model : int
         1 beam, 2 plate, 3 solid.
     refined : int
-        0 classical, 1 refined.
+        0 classical, 1 refined (curved_timoshenko).
     points : array, shape (V, 2), optional
         Section nodes (x2, x3), checked for sqrt(g) > 0.
 
@@ -85,8 +85,8 @@ def beam_curvature(sg, n_model, refined, points=None):
     Raises
     ------
     InputError
-        A curvature on an SG other than a 2-D msg: solid beam SG, with the refined model, with a twist k1, or a
-        center of curvature inside the section (sqrt(g) <= 0 at a node).
+        A curvature on an SG other than a 2-D msg: solid beam SG, with a twist k1, or a center of curvature inside the
+        section (sqrt(g) <= 0 at a node).
     """
     k = sg.curvature
     if not np.any(k):
@@ -94,8 +94,6 @@ def beam_curvature(sg, n_model, refined, points=None):
     if sg.msg != "solid" or n_model != 1 or int(sg.dim or 0) != 2:
         raise InputError("curvature is read on a 2-D beam SG (msg: solid, n_model: 1, the section in the (x2, x3) "
                          "plane), the yaml gives msg %r, n_model %r, a %s-D SG" % (sg.msg, n_model, sg.dim))
-    if refined:
-        raise InputError("an initially curved beam SG runs the classical model for now: give refined: 0")
     if k[0]:
         raise InputError("an initial twist k1 is not implemented yet: give curvature: [0, k2, k3]")
     if points is not None:
@@ -150,6 +148,9 @@ def homo_solid(sg, n_model, refined, solver):
     L = float(np.ptp(points, axis=0).max()) or 1.0
     pts_vd = points / L
     k_curv = beam_curvature(sg, n_model, refined, points)      # the solve takes k L, as it takes x / L
+    if k_curv is not None and refined and temp_ess is not None:
+        raise InputError("the curved refined (Timoshenko) section has no thermal terms yet: give refined: 0 for the "
+                         "thermal law, or remove cte from the materials for the elastic Timoshenko law")
     with stage("mesh tables"):
         batches = build_batches(sg.cells, pts_vd, n_sg)
     with stage("periodicity"):
@@ -230,6 +231,14 @@ def homo_solid(sg, n_model, refined, solver):
                 res.update(const_law=np.asarray(tapered_timoshenko(
                     law_hh, V0_uh, V1_uh, gamma_cols["Dhl1V0"], gamma_cols["Dhl1TV0"] + gamma_cols["Dl1e"],
                     V0_uh.T @ gamma_cols["Dl11V0"], omega)), V1=V1_uh)
+        elif refined and n_model == 1 and k_curv is not None:     # exact central solution, no h/l expansion
+            with stage("assembly"):
+                E_uu = assemble_csr(system["J"], n)
+                Dhl_uu, Dll_uu = operator_matrix(system, trial="1"), operator_matrix(system, trial="1", test="1")
+            with stage("solve"):
+                D6_hh, _ = curved_timoshenko(E_uu, Dhl_uu, Dll_uu, Psi_ur, np.repeat(np.asarray(C_ur)[0::3, 0], 3),
+                                               k_curv * L)
+            res.update(const_law=D6_hh, V1=None)
         elif refined and n_model == 1:
             with stage("assembly"):
                 gamma_cols = gamma_l_columns(system, 1, V0_uh)

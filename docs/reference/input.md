@@ -32,7 +32,7 @@ The SG dimension of `msg: solid` decides the element tables (`sg_mesh.build_batc
 | `omega` | float | the SG measure | length^dim | > 0 | measure the law is divided by, n_model 3 only, for an SG with voids at its boundary |
 | `reference` | float | 0 | - | 0..1 | msg: shell wall reference surface, 0 OML, 0.5 mid-surface, 1 IML |
 | `dim` | int | from the node spread | - | 1\|2\|3 | SG dimension of a msg: solid SG |
-| `curvature` | numbers | 0 0 0 | 1/length | 3 values | initial twist k1 and curvatures k2 k3 of the beam reference line (the SG origin), msg: solid 2D beam SG, classical model, k1 = 0 |
+| `curvature` | numbers | 0 0 0 | 1/length | 3 values | initial twist k1 and curvatures k2 k3 of the beam reference line (the SG origin), msg: solid 2D beam SG, k1 = 0; refined 1 gives the curved Timoshenko law (elastic, no dehomogenization yet) |
 | `analysis` | any | none | - | - | kept in the header, no route reads it |
 | `nodes` | mesh | required | length | - | node coordinates, one row of 1 to 3 numbers per node |
 | `cells` | mesh | cells or elements | - | - | elements, 0-based node numbers in gmsh order |

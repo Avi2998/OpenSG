@@ -96,8 +96,9 @@ $$
 
 to $\Gamma_h w$ (Voigt order 11 22 33 23 13 12). The constraints, the Euler-Bernoulli law and the thermal resultants
 keep their form, and $k = 0$ is the prismatic section. The solve takes $k L$ with the lengths divided by $L$. The
-mass is per unit length of the reference line. Refused for now: $k_1 \neq 0$, `refined: 1`, a 3D SG, `msg: shell`
-and the nonlinear route, and a center of curvature inside the section ($\sqrt{g} \le 0$ at a node).
+mass is per unit length of the reference line. `refined: 1` gives the curved Timoshenko law below. Refused for now:
+$k_1 \neq 0$, a 3D SG, `msg: shell` and the nonlinear route, a center of curvature inside the section ($\sqrt{g}
+\le 0$ at a node), and with `refined: 1` the thermal law and the dehomogenization.
 
 Implementation: `sg_gamma.curved_metric`, `sg_gamma.curve_Ge`, `sg_gamma.curved_B`, `sg_homo.beam_curvature`.
 
@@ -160,6 +161,52 @@ Implementation: `sg_assembly.gamma_l_columns` ($D_{hl}V_0$, $D_{hl}^TV_0$, $D_{l
 $V_0^TD_{ll}V_0$), `sg_constitutive.timoshenko_rhs`, `sg_constitutive.timoshenko`,
 `sg_constitutive.timoshenko_from_blocks`.
 
+## Curved Timoshenko law
+
+For an initially curved section the second-order expansion above is not used. Matched to a 3D model of a curved
+bar, it is first order in $hk$ in the out-of-plane shear compliance and depends on the reference point. The law is
+instead defined by the energy per unit length on the exact central states of a bar of constant curvature, with no
+expansion in $h/l$ or $hk$.
+
+On a 1D equilibrium state $R' = \mathcal{K} R$, $R = [F_1\ F_2\ F_3\ M_1\ M_2\ M_3]^T$ and
+$\mathcal{K} = \begin{bmatrix} -\tilde k & 0 \\ -\tilde e_1 & -\tilde k \end{bmatrix}$ from
+$F' + k\times F = 0$, $M' + k\times M + e_1\times F = 0$, the displacement in the local triad is
+
+$$
+u = G\, q(x_1) + W R(x_1), \qquad q' = -\mathcal{K}^T q + S R ,
+$$
+
+with $G$ the six rigid section fields, $q$ the section translation and rotation and $W$ the warping per resultant.
+The rigid fields carry no strain, so $\Gamma = (\Gamma_l G S + \Gamma_H W + \Gamma_l W \mathcal{K}) R$, and for every
+$R$
+
+$$
+\begin{aligned}
+E W + (D_{hl} - D_{hl}^T) W \mathcal{K} - D_{ll} W \mathcal{K}^2 + D_{hl} G S - D_{ll} G S \mathcal{K}
++ C_g \Lambda &= 0, \\
+G^T \left( D_{ll} G S + D_{hl}^T W + D_{ll} W \mathcal{K} \right) &= I, \\
+C_g^T W &= 0 ,
+\end{aligned}
+$$
+
+3D equilibrium, end-face forces equal to $R$, and the gauge ($C_g$ the area-weighted rigid fields). The rigid
+projections of the first equation are the 1D equilibrium equations, so $\Lambda = 0$ and the system, $6n + 72$
+unknowns, is square. Here $D_{hl}$ and $D_{ll}$ are the full operators of the curved section (not applied to $V_0$).
+The energy per unit length of the reference line is $\tfrac12 R^T \Sigma R$ with
+
+$$
+\Sigma = W^T E\, W + W^T D_{hl} X_1 + X_1^T D_{hl}^T W + X_1^T D_{ll} X_1, \qquad X_1 = G S + W \mathcal{K},
+$$
+
+and the Timoshenko law is $\Sigma^{-1}$ in the order $[\gamma_{11}\ 2\gamma_{12}\ 2\gamma_{13}\ \kappa_1\ \kappa_2\
+\kappa_3]$. $\Sigma$ does not depend on the gauge or on the reference point. The kinematic $S$ does, and is not
+symmetric at $O(hk)$, so it is not used as the compliance. At $k = 0$ the law equals the Timoshenko law above.
+Checks (`tests/unit/test_curvature.py`): the prismatic limit, Golovin's exact curved bar in-plane (Timoshenko and
+Goodier, sections 29 and 31), and a 3D ring sector built on the same section operators, in-plane and out-of-plane.
+
+Implementation: `sg_assembly.operator_matrix` ($D_{hl}$, $D_{ll}$), `sg_constitutive.beam_equilibrium_matrix`,
+`sg_constitutive.curved_timoshenko`.
+
 ## 3D segment
 
 A 3D SG along $x_1$ models a beam whose section changes along the span, with the same $\Gamma_\varepsilon$ and the
@@ -194,6 +241,7 @@ Implementation: `sg_dehom.dehom_solid`.
   Exposition (IMECE2025)*, Memphis, TN, Paper IMECE2025-167634. <https://doi.org/10.1115/IMECE2025-167634>
 - Yu, W., Hodges, D. H., Volovoi, V. V., and Cesnik, C. E. S. (2002). On Timoshenko-like modeling of initially
   curved and twisted composite beams. *International Journal of Solids and Structures*, 39, 5101–5121.
+- Timoshenko, S. P., and Goodier, J. N. (1970). *Theory of elasticity*, 3rd ed. McGraw-Hill, New York.
 - Yu, W. (2025). *Multiscale structural mechanics: Top-down modeling of composite structures using mechanics of
   structure genome*. John Wiley & Sons, Hoboken, NJ. <https://doi.org/10.1002/9781119092704>
 - Yu, W., Hodges, D. H., and Ho, J. C. (2012). Variational asymptotic beam sectional analysis – an updated version.

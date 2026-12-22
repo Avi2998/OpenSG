@@ -27,6 +27,9 @@ H11_hh, H12_hh, H22_hh:  plate second-order energy blocks (6, 6)
 S1_th, S2_th:      plate constraint couplings (2, 6)
 c1_th, c2_th:      kernel constants of the least-squares solution (2, 6)
 V1_uh:             first-order fluctuation columns (n, 4) beam, (n, 12) plate
+E_uu, Dhl_uu, Dll_uu:  sparse beam fluctuation operators E (h-h), D_hl (test h, trial 1), D_ll (1-1) (n, n)
+w_u:               area weight of the node of each fluctuation dof, from the <w1> Lagrange row (n,)
+kc:                initial twist and curvatures k1 k2 k3 in the units of the solve (3,)
 L:                 length of a tapered SG along its beam axis, or the length unit of the solve (float)
 n_model:           macro model, 1 beam, 2 plate, 3 solid (int)
 refined:           0 classical, 1 refined (int)
@@ -57,9 +60,12 @@ row_length:        length power of each fluctuation row, 1 a displacement, 0 a r
 """
 import numpy as np
 
+import scipy.sparse as sp
+import scipy.sparse.linalg as spla
+
 import jax
 import jax.numpy as jnp
-from opensg.sg_errors import InputError, MeshError
+from opensg.sg_errors import InputError, MeshError, SolverError
 
 
 LS_RCOND = 1e-12          # truncated-SVD cutoff of the U* least squares
@@ -160,6 +166,111 @@ def timoshenko_from_blocks(D_eff_hh, B_tim_hh, C_tim_hh):
     D_tim_ss = D_tim_ss.at[1:3, 3:6].set(Y_tim_ht.T[:, 1:4])
     D_tim_ss = D_tim_ss.at[1:3, 0].set(Y_tim_ht.T[:, 0])
     return D_tim_ss
+
+
+def beam_equilibrium_matrix(kc):
+    """Matrix K of the 1-D equilibrium R' = K R of a beam with constant initial curvature and no distributed load.
+
+    F' + k x F = 0 and M' + k x M + e1 x F = 0, R = [F1 F2 F3 M1 M2 M3].
+
+    Parameters
+    ----------
+    kc : array_like, shape (3,)
+        k1 k2 k3.
+
+    Returns
+    -------
+    numpy.ndarray, shape (6, 6)
+        K = [[-k~, 0], [-e1~, -k~]].
+    """
+    k = np.asarray(kc, float)
+    kt = np.array([[0.0, -k[2], k[1]], [k[2], 0.0, -k[0]], [-k[1], k[0], 0.0]])
+    e1t = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]])
+    K = np.zeros((6, 6))
+    K[:3, :3] = K[3:, 3:] = -kt
+    K[3:, :3] = -e1t
+    return K
+
+
+def curved_timoshenko(E_uu, Dhl_uu, Dll_uu, Psi_ur, w_u, kc):
+    """Timoshenko law of an initially curved beam section from the exact central solution of the section.
+
+    On a 1-D equilibrium state R' = K R the 3-D displacement in the local triad is u = G q(s) + W R(s), with G the six
+    rigid section fields, q' = -K^T q + S R and W (n, 6) the warping per resultant. For every R
+
+        E W + (D_hl - D_hl^T) W K - D_ll W K^2 + D_hl G S - D_ll G S K + C_g Lam = 0     3-D equilibrium
+        G^T (D_ll G S + D_hl^T W + D_ll W K) = I                                         end-face forces are R
+        C_g^T W = 0                                                                      gauge
+
+    with C_g the area-weighted rigid fields; Lam = 0 by 1-D equilibrium. The energy per unit length of the reference
+    line is 1/2 R^T Sig R, Sig = W^T E W + sym(W^T D_hl X1) + X1^T D_ll X1 with X1 = G S + W K, and the law is
+    Sig^-1. Nothing is expanded in h/l or h k. At k = 0 it equals timoshenko_from_blocks.
+
+    Parameters
+    ----------
+    E_uu, Dhl_uu, Dll_uu : scipy.sparse matrix, shape (n, n)
+        Fluctuation operators of the curved section (sg_assembly.operator_matrix, sg_solvers.direct.assemble_csr).
+    Psi_ur : array_like, shape (n, 4)
+        Translations and the twist [0, -x3, x2] (sg_constraints.rigid_body_rows).
+    w_u : array_like, shape (n,)
+        Area weight of the node of each dof (the <w1> Lagrange row, repeated over the 3 dofs of a node).
+    kc : array_like, shape (3,)
+        k1 k2 k3 in the units of the solve.
+
+    Returns
+    -------
+    law_ss : numpy.ndarray, shape (6, 6)
+        Timoshenko law in the order [eps11 gam12 gam13 kap1 kap2 kap3].
+    info : dict
+        ``W`` (n, 6), ``S`` (6, 6) the kinematic compliance (gauge dependent), ``residual`` and ``lagrange``
+        (relative), ``asymmetry`` of Sig before it is symmetrized.
+
+    Raises
+    ------
+    SolverError
+        The central solve is singular or its residual is not small.
+    """
+    E_uu, Dhl_uu, Dll_uu = (sp.csr_matrix(X) for X in (E_uu, Dhl_uu, Dll_uu))
+    Psi_ur = np.asarray(Psi_ur, float)
+    n = E_uu.shape[0]
+    x2_v, x3_v = Psi_ur[2::3, 3], -Psi_ur[1::3, 3]
+    G_ur = np.zeros((n, 6))
+    G_ur[:, :4] = Psi_ur[:, :4]
+    G_ur[0::3, 4], G_ur[0::3, 5] = x3_v, -x2_v                   # rotations about x2 and x3
+    Cg_ur = G_ur * np.asarray(w_u, float)[:, None]
+    K = beam_equilibrium_matrix(kc)
+    I6, Z = np.eye(6), lambda r, c: sp.csr_matrix((r, c))
+    DhlG, DllG = sp.csr_matrix(Dhl_uu @ G_ur), sp.csr_matrix(Dll_uu @ G_ur)
+    # unknowns vec(W) (6n), vec(S) (36), vec(Lam) (36), columns stacked
+    eq_W = sp.kron(I6, E_uu) + sp.kron(K.T, Dhl_uu - Dhl_uu.T) - sp.kron((K @ K).T, Dll_uu)
+    eq_S = sp.kron(I6, DhlG) - sp.kron(K.T, DllG)
+    eq_L = sp.kron(I6, sp.csr_matrix(Cg_ur))
+    res_W = sp.kron(I6, sp.csr_matrix(DhlG.T)) + sp.kron(K.T, sp.csr_matrix(DllG.T))
+    res_S = sp.kron(I6, sp.csr_matrix(G_ur.T @ DllG))
+    gauge_W = sp.kron(I6, sp.csr_matrix(Cg_ur.T))
+    M = sp.bmat([[eq_W, eq_S, eq_L], [res_W, res_S, Z(36, 36)], [gauge_W, Z(36, 36), Z(36, 36)]], format="csc")
+    rhs = np.concatenate([np.zeros(6 * n), I6.ravel(order="F"), np.zeros(36)])
+    try:
+        x = spla.splu(M).solve(rhs)
+    except RuntimeError as err:
+        raise SolverError("the central solve of the curved Timoshenko section is singular (%s)" % err) from err
+    residual = float(np.linalg.norm(M @ x - rhs) / np.linalg.norm(rhs))
+    if not np.all(np.isfinite(x)) or residual > 1e-8:
+        raise SolverError("the central solve of the curved Timoshenko section did not converge (relative residual "
+                          "%.1e)" % residual)
+    W_ur = x[:6 * n].reshape(n, 6, order="F")
+    S_ss = x[6 * n:6 * n + 36].reshape(6, 6, order="F")
+    Lam = x[6 * n + 36:].reshape(6, 6, order="F")
+    X1_ur = G_ur @ S_ss + W_ur @ K
+    WDX = W_ur.T @ (Dhl_uu @ X1_ur)
+    Sig = W_ur.T @ (E_uu @ W_ur) + WDX + WDX.T + X1_ur.T @ (Dll_uu @ X1_ur)
+    asym = float(np.abs(Sig - Sig.T).max() / np.abs(Sig).max())
+    Sig = 0.5 * (Sig + Sig.T)
+    law = np.linalg.inv(Sig)
+    law = 0.5 * (law + law.T)
+    info = dict(W=W_ur, S=S_ss, residual=residual, asymmetry=asym,
+                lagrange=float(np.abs(Lam).max() / max(np.abs(S_ss).max(), 1e-300)))
+    return law, info
 
 
 @jax.jit

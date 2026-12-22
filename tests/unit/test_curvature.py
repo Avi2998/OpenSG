@@ -8,13 +8,29 @@ Every reference is exact or independent of OpenSG:
   independent solve         the 60 x 40 mm aluminium rectangle, R = 0.5 m, reference on the inner surface, solved by
                             an independent curved-section code (TRI6, 2475 warping dofs, the same gauge)
   turned section            turning the section by 90 deg about x1 turns k3 into k2 and permutes the law
+The curved refined (Timoshenko) law, refined: 1, the exact central solution of the section:
+  prismatic limit           at k = 0 it equals OpenSG's prismatic Timoshenko law on the same section
+  Golovin's curved bar      nu = 0 plane stress, exact in 3-D (Timoshenko and Goodier, sections 29 and 31): the
+                            in-plane compliance (F1, F2, M3) per unit length of the reference line
+  3-D ring sector           the section operators extruded along a clamped arc with quartic elements, the exact
+                            linear 3-D strain in the curvilinear frame; energies of a central segment under six end
+                            loads, both the in-plane and the out-of-plane blocks
 """
 import numpy as np
 import pytest
+import scipy.sparse as sp
+import scipy.sparse.linalg as spla
+import jax.numpy as jnp
 
+from opensg.sg_assembly import operator_matrix, solid_system
+from opensg.sg_constitutive import curved_timoshenko, scale_back, unit_scale
+from opensg.sg_constraints import detect_periodicity, macro_axes, periodic_remap, rigid_body_rows
 from opensg.sg_dehom import msg_dehom
 from opensg.sg_errors import InputError
-from opensg.sg_homo import msg_homo
+from opensg.sg_homo import beam_curvature, msg_homo
+from opensg.sg_mesh import build_batches, type_groups
+from opensg.sg_solvers.direct import assemble_csr
+from opensg.sg_utilities import material_arrays, read_sg
 
 H, B, K3, R_REF = 0.06, 0.04, -2.0, 0.5          # x2 in [0, H], x3 in [-B/2, B/2], k3 = -1/R
 E, NU, ALPHA, RHO = 7e10, 0.3, 2.3e-5, 2700.0
@@ -113,7 +129,7 @@ def test_mass_per_unit_length_of_the_reference_line(runs):
 
 
 @pytest.mark.parametrize("kw, words", [
-    (dict(header="refined: 1"), "classical model"),
+    (dict(header="refined: 1"), "no thermal terms"),
     (dict(k=(0.1, 0.0, K3)), "twist k1"),
     (dict(k=(0.0, 0.0, 20.0)), "center of curvature"),
 ])
@@ -132,3 +148,174 @@ def test_curvature_needs_three_values(tmp_path):
     open(path, "w").write(open(path).read().replace("curvature: [0.0, 0.0, -2.0]", "curvature: [0.0, -2.0]"))
     with pytest.raises(InputError, match="curvature"):
         msg_homo(path)
+
+
+# ---- curved refined (Timoshenko) law
+
+ELASTIC = "{type: 0, E: %r, nu: %r, density: %r}"
+
+
+def refined_yaml(path, k, nu, nx=8, ny=6):
+    """The rectangle with refined: 1 and an isotropic material without cte."""
+    p = rect_yaml(path, k=k, nx=nx, ny=ny, material=None, dehom=None)
+    text = open(p).read().replace("refined: 0", "refined: 1")
+    open(p, "w").write(text.split("  1: ")[0] + "  1: " + ELASTIC % (E, nu, RHO) + "\n")
+    return p
+
+
+def golovin(h, b, R0, E_mod, ng=200):
+    """Exact in-plane compliance (F1, F2, M3) of a curved bar, nu = 0, section r in [R0, R0 + h], per unit length of
+    the reference line r = R0: end force in sin(theta), end force in cos(theta) and pure bending."""
+    ri, ro = R0, R0 + h
+    xg, wg = np.polynomial.legendre.leggauss(ng)
+    r, w = 0.5 * (ro - ri) * xg + 0.5 * (ro + ri), 0.5 * (ro - ri) * wg
+    abc = np.linalg.svd(np.array([[2 * x, -2 / x ** 3, 1 / x] for x in (ri, ro)]))[2][-1]
+    p = 2 * abc[0] * r - 2 * abc[1] / r ** 3 + abc[2] / r
+    q = 6 * abc[0] * r + 2 * abc[1] / r ** 3 + abc[2] / r
+    m = np.linalg.svd(np.array([[1 / x ** 2, 2.0, 1 + 2 * np.log(x)] for x in (ri, ro)]))[2][-1]
+    sr = np.array([0 * r, p, m[0] / r ** 2 + 2 * m[1] + m[2] * (1 + 2 * np.log(r))])
+    st = np.array([0 * r, q, -m[0] / r ** 2 + 2 * m[1] + m[2] * (3 + 2 * np.log(r))])
+    tau = np.array([-p, 0 * r, 0 * r])
+    wt = b * w * r / R0
+    energy = (np.einsum("ir,jr,r->ij", sr, sr, wt) + np.einsum("ir,jr,r->ij", st, st, wt)) / E_mod \
+        + np.einsum("ir,jr,r->ij", tau, tau, wt) / (E_mod / 2.0)
+    res = np.array([[b * np.sum(w * st[i]) for i in range(3)], [b * np.sum(w * tau[i]) for i in range(3)],
+                    [-b * np.sum(w * (r - R0) * st[i]) for i in range(3)]])
+    Li = np.linalg.inv(res)
+    return Li.T @ energy @ Li
+
+
+def energy_error(S, S_ref):
+    """Largest relative energy error over all states, max |eig(S_ref^-1/2 S S_ref^-1/2) - 1|."""
+    w, V = np.linalg.eigh(0.5 * (S_ref + S_ref.T))
+    X = V @ np.diag(w ** -0.5) @ V.T
+    return float(np.abs(np.linalg.eigvalsh(X @ (0.5 * (S + S.T)) @ X) - 1.0).max())
+
+
+def section_operators(path):
+    """Scaled operators of the section of a yaml, OpenSG's own assembly."""
+    sg = read_sg(path)
+    C_ess, _, _ = material_arrays(sg, 1)
+    E_unit = unit_scale(jnp.max(jnp.abs(C_ess)))
+    pts = np.array(sg.nodes, float)[:, :2]
+    L = float(np.ptp(pts, axis=0).max())
+    k = beam_curvature(sg, 1, 1, pts)
+    kL = np.zeros(3) if k is None else np.asarray(k) * L
+    report = detect_periodicity(pts, type_groups(sg.cells), macro_axes(1, 2), 3, sg.aperiodic, mesh_axes=None,
+                                verbose=False)
+    batches = build_batches(sg.cells, pts / L, 2)
+    pc, dof_map, n, _, _ = periodic_remap(pts, [np.asarray(b["cells"], np.int64) for b in batches], 1, report=report)
+    S = solid_system(batches, pc, n, C_ess / E_unit, 1, 2, False, None if k is None else kL)
+    rows = [rigid_body_rows(pts / L, dof_map, b["x_end"], b["dphi_dxi_qnp"], b["phi_qn"], b["W_q"],
+                            b["periodic_cells"]) for b in batches]
+    Psi, C_rows = np.asarray(rows[-1][0]), np.asarray(sum(r[1] for r in rows))
+    ops = dict(n=n, kL=kL, L=L, E_unit=float(E_unit), Psi=Psi, C=C_rows, E=assemble_csr(S["J"], n),
+               Dhl=operator_matrix(S, trial="1"), Dll=operator_matrix(S, trial="1", test="1"))
+    ops["law"], ops["info"] = curved_timoshenko(ops["E"], ops["Dhl"], ops["Dll"], Psi, np.repeat(C_rows[0::3, 0], 3),
+                                                kL)
+    return ops
+
+
+def lagrange_1d(ne, length, p=4):
+    """Degree-p Lagrange elements on [0, length]: node count and a function of an element range returning the
+    global mass, gradient (int N N'^T) and stiffness matrices."""
+    nn, h = p * ne + 1, length / ne
+    xi = np.linspace(-1.0, 1.0, p + 1)
+    xg, wg = np.polynomial.legendre.leggauss(p + 3)
+    Me, Ge, Se = (np.zeros((p + 1, p + 1)) for _ in range(3))
+    for t, wq in zip(xg, wg):
+        N, dN = np.ones(p + 1), np.zeros(p + 1)
+        for a in range(p + 1):
+            o = [xi[m] for m in range(p + 1) if m != a]
+            den = np.prod([xi[a] - v for v in o])
+            N[a] = np.prod([t - v for v in o]) / den
+            dN[a] = sum(np.prod([t - v for v in o if v != vv]) for vv in o) / den * 2.0 / h
+        Me += wq * h / 2 * np.outer(N, N)
+        Ge += wq * h / 2 * np.outer(N, dN)
+        Se += wq * h / 2 * np.outer(dN, dN)
+
+    def glob(elems):
+        out = []
+        for Xe in (Me, Ge, Se):
+            idx = [np.arange(p * e, p * e + p + 1) for e in elems]
+            r = np.concatenate([np.repeat(i, p + 1) for i in idx])
+            c = np.concatenate([np.tile(i, p + 1) for i in idx])
+            out.append(sp.csr_matrix((np.tile(Xe.ravel(), len(idx)), (r, c)), shape=(nn, nn)))
+        return out
+    return nn, h, glob
+
+
+def ring_sector_energies(ops, length=14.0, seg=(6.0, 8.0), ne=14):
+    """3-D and beam energies of the segment seg of a ring sector clamped at s = 0, six end loads (scaled units).
+
+    3-D stiffness K = M1 (x) E + G1 (x) D_hl + G1^T (x) D_hl^T + S1 (x) D_ll; the section resultants follow from
+    statics of the part beyond s. Returns W_3D and W_beam (6, 6), the energy of each pair of load cases."""
+    n, R0 = ops["n"], -1.0 / ops["kL"][2]
+    nn, h, glob = lagrange_1d(ne, length)
+    E_uu, Dhl, Dll = ops["E"], ops["Dhl"], ops["Dll"]
+    stiff = lambda M1, G1, S1: sp.kron(M1, E_uu) + sp.kron(G1, Dhl) + sp.kron(G1.T, Dhl.T) + sp.kron(S1, Dll)
+    K = stiff(*glob(range(ne))).tocsc()
+    x2, x3, C = ops["Psi"][2::3, 3], -ops["Psi"][1::3, 3], ops["C"]
+    loads = np.zeros((n, 6))
+    loads[:, :4] = C[:, :4]
+    loads[0::3, 4], loads[0::3, 5] = C[0::3, 0] * x3, -C[0::3, 0] * x2
+    f = loads.reshape(-1, 3, 6)
+    R_end = np.vstack([f.sum(0), np.sum(x2[:, None] * f[:, 2] - x3[:, None] * f[:, 1], 0),
+                       np.sum(x3[:, None] * f[:, 0], 0), -np.sum(x2[:, None] * f[:, 0], 0)])
+
+    def frame(s):
+        t = s / R0
+        return R0 * np.array([np.cos(t), np.sin(t), 0.0]), \
+            np.array([[-np.sin(t), np.cos(t), 0.0], [np.cos(t), np.sin(t), 0.0], [0.0, 0.0, -1.0]])
+    X_e, B_e = frame(length)
+
+    def resultants(s, R):
+        X, Bm = frame(s)
+        P = B_e.T @ R[:3]
+        return np.concatenate([Bm @ P, Bm @ (B_e.T @ R[3:] + np.cross(X_e - X, P))])
+    free = np.arange(n, nn * n)
+    F = np.zeros((nn * n, 6))
+    F[(nn - 1) * n:] = loads
+    U = np.zeros((nn * n, 6))
+    U[free] = spla.splu(K[free][:, free]).solve(F[free])
+    W3 = 0.5 * U.T @ (stiff(*glob(range(int(round(seg[0] / h)), int(round(seg[1] / h))))) @ U)
+    xg, wg = np.polynomial.legendre.leggauss(12)
+    sq, wq = 0.5 * (seg[1] - seg[0]) * xg + 0.5 * (seg[1] + seg[0]), 0.5 * (seg[1] - seg[0]) * wg
+    Rq = np.array([[resultants(s, R_end[:, c]) for c in range(6)] for s in sq])
+    Wb = 0.5 * np.einsum("q,qir,rt,qjt->ij", wq, Rq, np.linalg.inv(ops["law"]), Rq)
+    return 0.5 * (W3 + W3.T), Wb
+
+
+def test_curved_refined_prismatic_limit(tmp_path):
+    straight = msg_homo(refined_yaml(tmp_path / "straight.yaml", None, NU))["const_law"]
+    ops = section_operators(refined_yaml(tmp_path / "zero.yaml", None, NU))
+    law = scale_back(dict(const_law=ops["law"]), 1, ops["L"], ops["E_unit"])["const_law"]
+    assert rel(law, straight) <= 1e-12
+    tiny = msg_homo(refined_yaml(tmp_path / "tiny.yaml", (0.0, 0.0, -1e-12), NU))
+    assert tiny["V1"] is None
+    assert rel(tiny["const_law"], straight) <= 1e-9
+
+
+@pytest.mark.parametrize("ratio", [2.0, 10.0])
+def test_curved_refined_against_golovin(tmp_path, ratio):
+    k3 = -1.0 / (ratio * H)
+    law = msg_homo(refined_yaml(tmp_path / "bar.yaml", (0.0, 0.0, k3), 0.0))["const_law"]
+    assert rel(law, law.T) <= 1e-14
+    S = np.linalg.inv(law)
+    assert np.max(np.abs(S[np.ix_([0, 1, 5], [2, 3, 4])])) <= 1e-10 * np.max(np.abs(S))
+    assert energy_error(S[np.ix_([0, 1, 5], [0, 1, 5])], golovin(H, B, 1.0 / abs(k3), E)) <= 1e-4    # mesh only
+
+
+def test_curved_refined_against_ring_sector(tmp_path):
+    ops = section_operators(refined_yaml(tmp_path / "ring.yaml", (0.0, 0.0, -1.0 / (5.0 * H)), NU, nx=4, ny=3))
+    assert ops["info"]["residual"] <= 1e-10 and ops["info"]["lagrange"] <= 1e-8
+    W3, Wb = ring_sector_energies(ops)
+    for block in ([0, 1, 5], [2, 3, 4]):                     # in-plane F1 F2 M3, out-of-plane F3 M1 M2
+        assert energy_error(Wb[np.ix_(block, block)], W3[np.ix_(block, block)]) <= 1e-5
+
+
+def test_curved_refined_refusals(tmp_path):
+    path = refined_yaml(tmp_path / "dehom.yaml", (0.0, 0.0, K3), NU, nx=2, ny=2)
+    open(path, "a").write("dehom:\n  cases:\n  - {case: f, kind: force, values: [1, 0, 0, 0, 0, 0]}\n")
+    with pytest.raises(InputError, match="no dehomogenization"):
+        msg_dehom(path)

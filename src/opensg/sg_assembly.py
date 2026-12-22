@@ -55,6 +55,7 @@ from opensg.sg_gamma import (SHELL_NDOF, _condense, _grad_rows, _macro_Ge, _oper
 from opensg.sg_gamma import (_M3P_TIE, _M4P_TIE, _REF_NODES, _TYING_9, _mitc3p_bubble,  # noqa: F401
                              _shell_macro_rows, _shell_op_rows, _shell_tied_shear)
 from opensg.sg_mesh import fe_tables
+from opensg.sg_solvers.direct import assemble_csr
 from opensg.sg_utilities import slab_budget
 
 _OPS = ("h", "1", "2")
@@ -883,6 +884,71 @@ def system_columns(S, n_model, U=None, eps=None, trial="h", test="h"):
                                                       b["periodic_cells"], S["n"], n_model, S["n_sg"], U=U,
                                                       eps=eps_b, trial=trial, test=test, kc=S.get("kc")))
     return cols_gm
+
+
+@jax.jit
+def _operator_elements(x_end, dphi_dxi_qnp, phi_qn, W_q, C_ess, trial, test, kc=None):
+    """Element matrices int B_test^T C B_trial dV of one solid batch, dofs node-major.
+
+    Parameters
+    ----------
+    x_end, dphi_dxi_qnp, phi_qn, W_q, C_ess
+        As in kernel_columns.
+    trial, test : jax.Array of int32, shape ()
+        Operator indices of _OPS.
+    kc : jax.Array, shape (3,), optional
+        Initial twist and curvatures of a 2-D beam SG, None prismatic.
+
+    Returns
+    -------
+    jax.Array, shape (E, 3N, 3N)
+        Rows the test dofs, columns the trial dofs.
+    """
+    E, N = int(x_end.shape[0]), int(x_end.shape[1])
+    zero_s = jnp.zeros(6, x_end.dtype)
+
+    def element(t):
+        x_nd, C_ss = t
+
+        def residual(u_k):
+            return _element_residual_single_case(u_k.reshape(N, 3), x_nd, dphi_dxi_qnp, phi_qn, W_q, C_ss, zero_s,
+                                                 trial, test, kc).reshape(-1)
+        return jax.jacfwd(residual)(jnp.zeros(3 * N, x_end.dtype))
+
+    chunk = max(1, int(slab_budget() / (int(W_q.shape[0]) * N * 3 * 8 * (3 * N + 4))))
+    return _slab_map(jax.vmap(element), (x_end, C_ess), E, chunk)
+
+
+def operator_matrix(S, trial="h", test="h"):
+    """Sparse matrix sum_e int B_test^T C B_trial dV of a solid system, no pinned rows.
+
+    With trial "1" it is D_hl (test "h") or D_ll (test "1") of the beam fluctuation energy: the operators that
+    system_columns applies to given columns, here as matrices for a solve on all the fluctuation dofs.
+
+    Parameters
+    ----------
+    S : dict
+        System of solid_system.
+    trial, test : str
+        Operators "h" | "1" | "2".
+
+    Returns
+    -------
+    scipy.sparse.csr_matrix, shape (n, n)
+        Rows the test dofs, columns the trial dofs.
+
+    Raises
+    ------
+    InputError
+        Unknown operator.
+    """
+    if trial not in _OPS or test not in _OPS:
+        raise InputError("trial/test must be in %s" % (_OPS,))
+    i_trial, i_test = _op_index(_OPS.index(trial)), _op_index(_OPS.index(test))
+    kc = S.get("kc")
+    batches = [(np.asarray(_operator_elements(b["x_end"], b["dphi_dxi_qnp"], b["phi_qn"], b["W_q"], b["C"], i_trial,
+                                              i_test, kc)), np.asarray(b["periodic_cells"])) for b in S["batches"]]
+    return assemble_csr(batches, S["n"])
 
 
 def gamma_l_columns(S, n_model, V0):
