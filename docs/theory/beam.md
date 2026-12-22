@@ -73,6 +73,34 @@ The zeroth-order problem of {doc}`basics` with this $\Gamma_\varepsilon$ gives $
 $\bar C = (D_{\varepsilon\varepsilon} + V_0^T D_{h\varepsilon})/\omega$, which may couple all four modes (Yu 2025,
 Sec. 6.3.2). $\omega = 1$ for a cross-section and the length of the segment for a 3D SG.
 
+## Initially curved section
+
+A 2D cross-section of a beam whose reference line has the initial curvatures $k_2, k_3$ (yaml key `curvature:
+[k1, k2, k3]`, the reference line through the SG origin) uses the curved operators of Yu et al. (2002) and Yu et al.
+(2012), here without the twist $k_1$. The position $r(x_1) + x_2 b_2 + x_3 b_3$ gives the metric
+
+$$
+\sqrt{g} = 1 - x_2 k_3 + x_3 k_2 ,
+$$
+
+and every SG integral takes the weight $\sqrt{g}\,dA$. The rows 11, 13, 12 of $\Gamma_\varepsilon$ are divided by
+$\sqrt{g}$, and the derivative of the fluctuation along $x_1$ becomes $(w' + k \times w)/\sqrt{g}$, which adds the
+operator
+
+$$
+\Gamma_R\, w = \frac{1}{\sqrt{g}}
+\begin{bmatrix}
+k_2 w_3 - k_3 w_2 & 0 & 0 & 0 & -k_2 w_1 & k_3 w_1
+\end{bmatrix}^T
+$$
+
+to $\Gamma_h w$ (Voigt order 11 22 33 23 13 12). The constraints, the Euler-Bernoulli law and the thermal resultants
+keep their form, and $k = 0$ is the prismatic section. The solve takes $k L$ with the lengths divided by $L$. The
+mass is per unit length of the reference line. Refused for now: $k_1 \neq 0$, `refined: 1`, a 3D SG, `msg: shell`
+and the nonlinear route, and a center of curvature inside the section ($\sqrt{g} \le 0$ at a node).
+
+Implementation: `sg_gamma.curved_metric`, `sg_gamma.curve_Ge`, `sg_gamma.curved_B`, `sg_homo.beam_curvature`.
+
 ## Timoshenko law
 
 The fluctuation gets a first-order part, $V = V_0\bar\varepsilon + V_1$, driven by $\bar\varepsilon'$ through
@@ -164,6 +192,8 @@ Implementation: `sg_dehom.dehom_solid`.
 - Bagla, A., Camarena, E., and Yu, W. (2025b). Timoshenko beam modeling of realistic wind turbine blades using
   mechanics of structure genome. In *Proceedings of the ASME 2025 International Mechanical Engineering Congress and
   Exposition (IMECE2025)*, Memphis, TN, Paper IMECE2025-167634. <https://doi.org/10.1115/IMECE2025-167634>
+- Yu, W., Hodges, D. H., Volovoi, V. V., and Cesnik, C. E. S. (2002). On Timoshenko-like modeling of initially
+  curved and twisted composite beams. *International Journal of Solids and Structures*, 39, 5101–5121.
 - Yu, W. (2025). *Multiscale structural mechanics: Top-down modeling of composite structures using mechanics of
   structure genome*. John Wiley & Sons, Hoboken, NJ. <https://doi.org/10.1002/9781119092704>
 - Yu, W., Hodges, D. H., and Ho, J. C. (2012). Variational asymptotic beam sectional analysis – an updated version.

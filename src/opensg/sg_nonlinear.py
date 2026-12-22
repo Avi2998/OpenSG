@@ -59,6 +59,8 @@ def msg_nonlinear(yaml_path, homo=None):
         raise InputError("the nonlinear route is the classical beam on a 2-D cross-section SG meshed with solid "
                          "elements: msg: solid, n_model: 1, refined: 0, the yaml gives msg %r, n_model %r, refined %r, "
                          "a %s-D SG" % (sg.msg, sg.n_model, sg.refined, sg.dim))
+    if np.any(sg.curvature):
+        raise InputError("the nonlinear route is prismatic: remove curvature from the yaml")
     block = nonlinear_block(yaml_path)
     if block is None or "strain" not in block:
         raise InputError("the yaml needs a block nonlinear: with strain: [eps11, k1, k2, k3] (the macro strain)")

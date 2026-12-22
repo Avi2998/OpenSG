@@ -413,6 +413,8 @@ def _write(homo, path, base, dt, n_model, refined, hdr, shell):
     name, cols = _LAWS.get((n_model, refined), ("", ""))
     model = "%s%s model" % ("msg-%s " % hdr["msg"] if hdr.get("msg") else "",
                             {1: "beam", 2: "plate", 3: "3D solid"}.get(n_model, ""))
+    if homo.get("curvature") is not None:
+        model += ", initially curved, k1 k2 k3 = %s" % " ".join("%.6g" % k for k in homo["curvature"])
     date = datetime.datetime.now().isoformat(timespec="seconds")
     solver = _solver_used(str(hdr.get("solver") or "auto"), homo, shell, path)
     if homo.get("const_law") is None:

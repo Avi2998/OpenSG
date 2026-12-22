@@ -26,7 +26,7 @@ class SG:
     materials : dict or list of dict
         Solid: {material id: block}. Shell: the yaml material table.
     header : dict
-        Top-level scalar keys of the yaml (msg n_model refined aperiodic omega reference analysis dim solver).
+        Top-level keys of the yaml (msg n_model refined aperiodic omega reference analysis dim solver curvature).
     dim : int or None
         SG dimension n_sg of a solid SG (1, 2, 3), None for a shell SG.
     mat_id : numpy.ndarray, shape (n_elem,) or None
@@ -130,6 +130,11 @@ class SG:
         return float(self.header.get("reference", REFERENCE_DEFAULT))
 
     @property
+    def curvature(self):
+        """Initial twist and curvatures k1 k2 k3 of the beam reference line, zeros when not given (ndarray, (3,))."""
+        return np.asarray(self.header.get("curvature", (0.0, 0.0, 0.0)), float).ravel()
+
+    @property
     def solver(self):
         """Solver key of the yaml, default "auto" (str)."""
         return str(self.header.get("solver", "auto")).strip()
@@ -181,8 +186,11 @@ class Result(dict):
         Effective conductivity.
     drill : dict or None
         Drilling multipliers of a surface shell beam (mu0, mu1 per input node, units L and E of the solve).
+    curvature : numpy.ndarray, shape (3,) or None
+        Initial twist and curvatures k1 k2 k3 of a curved beam SG, None for a prismatic SG.
     """
-    KEYS = ("const_law", "V0", "V1", "periodicity", "mass", "cte_eff", "beta_eff", "thermal", "k_eff", "drill")
+    KEYS = ("const_law", "V0", "V1", "periodicity", "mass", "cte_eff", "beta_eff", "thermal", "k_eff", "drill",
+            "curvature")
 
     const_law = _key("const_law", "numpy.ndarray, shape (n_h, n_h): effective law")
     V0 = _key("V0", "numpy.ndarray, shape (n_dof, n_e) or None: zeroth-order fluctuation")
@@ -193,6 +201,7 @@ class Result(dict):
     beta_eff = _key("beta_eff", "numpy.ndarray, shape (6,) or None: effective thermal stress per unit temperature")
     thermal = _key("thermal", "dict or None: thermal law of the beam and plate models")
     k_eff = _key("k_eff", "numpy.ndarray, shape (3, 3) or None: effective conductivity")
+    curvature = _key("curvature", "numpy.ndarray, shape (3,) or None: initial twist and curvatures k1 k2 k3")
 
     def __init__(self, *args, **kwargs):
         """Result of a dict or keywords, every key checked as __setitem__ checks it.

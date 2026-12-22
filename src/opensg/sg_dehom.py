@@ -29,7 +29,7 @@ from opensg.sg_assembly import (_gather, _shell_B, _shell_macro_Ge, _shell_point
 from opensg.sg_constitutive import unit_scale
 from opensg.sg_constraints import detect_periodicity, macro_axes, periodic_remap, rigid_body_rows
 from opensg.sg_errors import InputError, MeshError
-from opensg.sg_homo import homo_solid, msg_homo
+from opensg.sg_homo import beam_curvature, homo_solid, msg_homo
 from opensg.sg_mesh import build_batches, is_line_mesh, line_order, line_strip, strip_basis, type_groups
 from opensg.sg_solvers import make_solver
 from opensg.sg_utilities import element_sections, layup_sgs, material_arrays, read_sg
@@ -325,7 +325,7 @@ def macro_states(n_model, refined, const_law, case, beta=None):
 # ---- msg: solid
 
 @partial(jax.jit, static_argnames=("n_model", "n_sg"))
-def _batch_fields(x_end, dphi_dxi_qnp, phi_qn, W_q, C_ess, u_eknd, eps_h, n_model, n_sg):
+def _batch_fields(x_end, dphi_dxi_qnp, phi_qn, W_q, C_ess, u_eknd, eps_h, n_model, n_sg, kc=None):
     """Local strain and stress at the Gauss points of one element batch.
 
     Parameters
@@ -342,19 +342,21 @@ def _batch_fields(x_end, dphi_dxi_qnp, phi_qn, W_q, C_ess, u_eknd, eps_h, n_mode
         Macro strain.
     n_model, n_sg : int
         Macro model and SG dimension.
+    kc : jax.Array, (3,), optional
+        Initial twist and curvatures of a 2-D beam SG in the units of x_end (sg_gamma.curved_B), None prismatic.
 
     Returns
     -------
     x_eqd : jax.Array, (E, Q, d)
         Gauss points.
     dV_eq : jax.Array, (E, Q)
-        Quadrature weight times abs(det J).
+        Quadrature weight times abs(det J), times sqrt(g) with kc.
     strain_eqi : jax.Array, (E, Q, 6)
         Strain, engineering shear.
     stress_eqi : jax.Array, (E, Q, 6)
         Stress.
     """
-    tab = element_tables(x_end, dphi_dxi_qnp, phi_qn, W_q, n_model, n_sg)
+    tab = element_tables(x_end, dphi_dxi_qnp, phi_qn, W_q, n_model, n_sg, kc)
     dphi_eqnk = tab["dphi_dx"]
     zero_eqn = jnp.zeros(dphi_eqnk.shape[:-1], dphi_eqnk.dtype)
     dphi_eqnk = (jnp.concatenate([jnp.stack([zero_eqn] * (3 - n_sg), -1), dphi_eqnk], -1) if n_sg < 3
@@ -366,10 +368,23 @@ def _batch_fields(x_end, dphi_dxi_qnp, phi_qn, W_q, C_ess, u_eknd, eps_h, n_mode
             return jnp.einsum("eqn,en->eq", d_eqn, u_end[..., i])
         return jnp.stack([grad(dx_eqn, 0), grad(dy_eqn, 1), grad(dz_eqn, 2), grad(dy_eqn, 2) + grad(dz_eqn, 1),
                           grad(dx_eqn, 2) + grad(dz_eqn, 0), grad(dx_eqn, 1) + grad(dy_eqn, 0)], -1)
-    strain_eqi = (jnp.einsum("eqip,p->eqi", tab["Ge"], eps_h)
-                  + strain(u_eknd[:, 0], dphi_eqnk[..., 0], dphi_eqnk[..., 1], dphi_eqnk[..., 2])
-                  + strain(u_eknd[:, 1], phi_eqn, zero_eqn, zero_eqn)
-                  + strain(u_eknd[:, 2], zero_eqn, phi_eqn, zero_eqn))
+    if kc is None:
+        strain_eqi = (jnp.einsum("eqip,p->eqi", tab["Ge"], eps_h)
+                      + strain(u_eknd[:, 0], dphi_eqnk[..., 0], dphi_eqnk[..., 1], dphi_eqnk[..., 2])
+                      + strain(u_eknd[:, 1], phi_eqn, zero_eqn, zero_eqn)
+                      + strain(u_eknd[:, 2], zero_eqn, phi_eqn, zero_eqn))
+    else:                                 # curved beam: the x1 slot over sqrt(g) and the terms k x w of operator h
+        x_eqd = jnp.einsum("qn,end->eqd", phi_qn, x_end)
+        inv_eq = 1.0 / (1.0 - x_eqd[..., n_sg - 2] * kc[2] + x_eqd[..., n_sg - 1] * kc[1])
+        w_eqi = jnp.einsum("qn,eni->eqi", phi_qn, u_eknd[:, 0])
+        z_eq = jnp.zeros_like(inv_eq)
+        kw_eqi = jnp.stack([(kc[1] * w_eqi[..., 2] - kc[2] * w_eqi[..., 1]) * inv_eq, z_eq, z_eq, z_eq,
+                            -kc[1] * w_eqi[..., 0] * inv_eq, kc[2] * w_eqi[..., 0] * inv_eq], -1)
+        strain_eqi = (jnp.einsum("eqip,p->eqi", tab["Ge"], eps_h) + kw_eqi
+                      + strain(u_eknd[:, 0], dphi_eqnk[..., 0] * inv_eq[..., None], dphi_eqnk[..., 1],
+                               dphi_eqnk[..., 2])
+                      + strain(u_eknd[:, 1], phi_eqn * inv_eq[..., None], zero_eqn, zero_eqn)
+                      + strain(u_eknd[:, 2], zero_eqn, phi_eqn, zero_eqn))
     return (jnp.einsum("qn,end->eqd", phi_qn, x_end), tab["dV_q"], strain_eqi,
             jnp.einsum("eij,eqj->eqi", C_ess, strain_eqi))
 
@@ -454,11 +469,12 @@ def temperature_fluctuations(sg, n_model, refined, points, report, thermal, cond
     E_ref = 1.0 if C_ess is None else unit_scale(jnp.max(jnp.abs(C_ess)))
     L_ref = float(np.ptp(points, axis=0).max()) or 1.0
     points_scaled = points / L_ref
+    k_curv = beam_curvature(sg, n_model, refined, points)
     batches = build_batches(sg.cells, points_scaled, n_sg)
     periodic_cells, dof_map, n_dof, _, _ = periodic_remap(points, [np.asarray(b["cells"], np.int64) for b in batches],
                                                           n_model, report=report)
     system = solid_system(batches, periodic_cells, n_dof, None if C_ess is None else C_ess / E_ref, n_model, n_sg,
-                          n_model == 2 and refined == 1)
+                          n_model == 2 and refined == 1, None if k_curv is None else k_curv * L_ref)
     rows = [rigid_body_rows(points_scaled, dof_map, b["x_end"], b["dphi_dxi_qnp"], b["phi_qn"], b["W_q"],
                             b["periodic_cells"]) for b in batches]
     Psi, C_rows = rows[-1][0], sum(row[1] for row in rows)
@@ -511,6 +527,8 @@ def dehom_solid(sg, n_model, refined, homo, cases):
         raise InputError("a 3-D beam SG gives the beam law only: recover the local fields on its 2-D section SG")
     C_ess, temp_ess, k_ess = material_arrays(sg, n_model)
     points = np.array(sg.nodes, float)[:, :n_sg]
+    k_curv = beam_curvature(sg, n_model, refined, points)
+    kc = None if k_curv is None else jnp.asarray(k_curv)
     report = detect_periodicity(points, type_groups(sg.cells), macro_axes(n_model, n_sg), 3,
                                 sg.aperiodic, verbose=False)
     if any(rep["decision"] == "aperiodic" for rep in report.values()):
@@ -566,7 +584,7 @@ def dehom_solid(sg, n_model, refined, homo, cases):
         for b, cells_en in zip(batches, periodic_cells):
             x_eqd, dV_eq, strain_eqi, stress_eqi = _batch_fields(
                 b["x_end"], b["dphi_dxi_qnp"], b["phi_qn"], b["W_q"], C_ess[jnp.asarray(b["idx"])],
-                _gather(u_nk, jnp.asarray(cells_en), 3), jnp.asarray(eps_h), n_model, n_sg)
+                _gather(u_nk, jnp.asarray(cells_en), 3), jnp.asarray(eps_h), n_model, n_sg, kc)
             n_q = x_eqd.shape[1]
             out["points"].append(np.asarray(x_eqd).reshape(-1, n_sg))
             out["element"].append(np.repeat(b["idx"], n_q))

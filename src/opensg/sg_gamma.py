@@ -11,6 +11,9 @@ e1:              fiber direction of a surface element from the yaml orientation 
 perm:            axes (beam axis, cross-section axis 1, cross-section axis 2), (0, 1, 2) for surface SGs (3,)
 shear:           element rule, "mitc9" | "mitc4p" | "mitc3p" | "none" | "mitc_line" (str)
 pts:             frame, metric and points of a shell element at its Gauss points, from _shell_points (tuple)
+kc:              initial twist and curvatures k1 k2 k3 of a beam reference line, in the units of x_nd, None for a
+                 prismatic beam (3,)
+sqrtg_q:         metric sqrt(g) = 1 - x2 k3 + x3 k2 of an initially curved beam at the quadrature points (Q,)
 C_ss:            wall law of a shell element [ABD, G] (8, 8)
 """
 from functools import partial
@@ -87,7 +90,7 @@ def _grad_rows(x_nd, dphi_dxi_qnp):
             det_J_q, dphi_dx_qnd)
 
 
-def _macro_Ge(x_nd, phi_qn, n_model, n_sg):
+def _macro_Ge(x_nd, phi_qn, n_model, n_sg, kc=None):
     """Macro strain map of one element at its quadrature points.
 
     Parameters
@@ -100,6 +103,8 @@ def _macro_Ge(x_nd, phi_qn, n_model, n_sg):
         1 beam, 2 plate, 3 solid.
     n_sg : int
         SG dimension.
+    kc : jax.Array, shape (3,), optional
+        Initial twist and curvatures of a beam (curve_Ge), None prismatic.
 
     Returns
     -------
@@ -123,9 +128,97 @@ def _macro_Ge(x_nd, phi_qn, n_model, n_sg):
     mask_y3_sh = jnp.zeros((6, 4)).at[0, 2].set(1.0).at[5, 1].set(-1.0)
     y3_q = x_qd[:, n_sg - 1]
     y2_q = jnp.zeros_like(x_qd[:, 0]) if n_sg == 1 else x_qd[:, n_sg - 2]
-    return (mask_ones_sh[None, :, :]
-            + mask_y2_sh[None, :, :] * y2_q[:, None, None]
-            + mask_y3_sh[None, :, :] * y3_q[:, None, None])
+    Ge_qsh = (mask_ones_sh[None, :, :]
+              + mask_y2_sh[None, :, :] * y2_q[:, None, None]
+              + mask_y3_sh[None, :, :] * y3_q[:, None, None])
+    return Ge_qsh if kc is None else curve_Ge(Ge_qsh, curved_metric(x_qd, kc, n_sg))
+
+
+# ---- solid, initially curved beam (2-D beam SG)
+#
+# Reference line with initial curvatures k2, k3 (k1 = 0), section frame b1 b2 b3, the SG in the (x2, x3) plane.
+# The position x = r(x1) + x2 b2 + x3 b3 gives g1 = sqrt(g) b1, sqrt(g) = 1 - x2 k3 + x3 k2, and d(w_i b_i)/dx1 =
+# (w' + k x w)_i b_i. The strain of the fluctuation w and of the classical beam strains (Yu, Hodges, Volovoi and
+# Cesnik 2002, Yu, Hodges and Ho 2012, with k1 = 0) is then, Voigt 11 22 33 23 13 12, engineering shear,
+#
+#   11: (eps11 + x3 kappa2 - x2 kappa3 + w1' + k2 w3 - k3 w2) / sqrt(g)
+#   13: (x2 kappa1 + w3' - k2 w1) / sqrt(g) + w1,3
+#   12: (-x3 kappa1 + w2' + k3 w1) / sqrt(g) + w1,2
+#   22, 33, 23: w2,2  w3,3  w2,3 + w3,2
+#
+# and every SG integral takes the weight sqrt(g) dA. kc = 0 gives the prismatic operators of the solid kernels.
+
+def curved_metric(x_qd, kc, n_sg):
+    """Metric sqrt(g) = 1 - x2 k3 + x3 k2 of an initially curved beam.
+
+    Parameters
+    ----------
+    x_qd : jax.Array, shape (Q, d)
+        Points, (x2, x3) in the last two columns.
+    kc : jax.Array, shape (3,)
+        k1 k2 k3 in the units of x_qd.
+    n_sg : int
+        SG dimension, 2.
+
+    Returns
+    -------
+    jax.Array, shape (Q,)
+        sqrt(g).
+    """
+    return 1.0 - x_qd[:, n_sg - 2] * kc[2] + x_qd[:, n_sg - 1] * kc[1]
+
+
+def curve_Ge(Ge_qsh, sqrtg_q):
+    """Beam macro strain map of an initially curved beam: rows 11, 13, 12 over sqrt(g).
+
+    Parameters
+    ----------
+    Ge_qsh : jax.Array, shape (Q, 6, 4)
+        Prismatic map of eps11 k1 k2 k3.
+    sqrtg_q : jax.Array, shape (Q,)
+        Metric.
+
+    Returns
+    -------
+    jax.Array, shape (Q, 6, 4)
+        Curved map.
+    """
+    inv_q = 1.0 / sqrtg_q
+    one_q = jnp.ones_like(inv_q)
+    return Ge_qsh * jnp.stack([inv_q, one_q, one_q, one_q, inv_q, inv_q], -1)[:, :, None]
+
+
+def curved_B(op, dx, dy, dz, phi_qn, kc, sqrtg_q):
+    """Fluctuation strain operator of an initially curved beam, dofs node-major (3 n + i).
+
+    Parameters
+    ----------
+    op : int, traced int or None
+        None or 0 the SG derivatives with the curvature terms k x w, 1 the macro derivative along x1 (w').
+    dx, dy, dz : jax.Array, shape (Q, N)
+        Gradient rows.
+    phi_qn : jax.Array, shape (Q, N)
+        Basis values.
+    kc : jax.Array, shape (3,)
+        k1 k2 k3, k1 not read (zero).
+    sqrtg_q : jax.Array, shape (Q,)
+        Metric.
+
+    Returns
+    -------
+    jax.Array, shape (Q, 6, 3N)
+        Strain of each dof, Voigt 11 22 33 23 13 12.
+    """
+    rx, ry, rz = _operator_rows(op, dx, dy, dz, phi_qn)
+    phi = jnp.broadcast_to(phi_qn, dx.shape).astype(dx.dtype)
+    h = 1.0 if op is None else jax.nn.one_hot(op, 3, dtype=dx.dtype)[0]
+    inv_q1 = (1.0 / sqrtg_q)[:, None]
+    rx = rx * inv_q1
+    k2p, k3p = h * kc[1] * phi * inv_q1, h * kc[2] * phi * inv_q1
+    z = jnp.zeros_like(dx)
+    rows = ((rx, -k3p, k2p), (z, ry, z), (z, z, rz), (z, rz, ry), (rz - k2p, z, rx), (ry + k3p, rx, z))
+    Q, N = dx.shape
+    return jnp.stack([jnp.stack(r, -1) for r in rows], axis=1).reshape(Q, 6, N * 3)
 
 
 # ---- shell

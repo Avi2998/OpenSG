@@ -19,6 +19,7 @@ temp_ess:        free thermal strain of each element (E, 6)
 ke:              how the element stiffness is formed, "einsum" | "jacfwd" (str)
 batches:         element batches of sg_mesh.build_batches, periodic_cells one (E, N) per batch (list)
 hi:              higher quadrature of the refined plate (bool)
+kc:              initial twist and curvatures k1 k2 k3 of a 2-D beam SG in the units of x_end, None prismatic (3,)
 S:               fluctuation system of solid_system (dict)
 V0:              classical fluctuation columns (n_unique, H)
 k_ess:           conductivity of each element (E, 3, 3)
@@ -48,7 +49,8 @@ from fe_jax.setup import (transform_global_unraveled_to_element_node,
 
 from opensg.sg_errors import InputError
 from opensg.sg_gamma import (SHELL_NDOF, _condense, _grad_rows, _macro_Ge, _operator_rows, _shell_B, _shell_bubble,
-                             _shell_macro_Ge, _shell_material_turn, _shell_points, _turn)
+                             _shell_macro_Ge, _shell_material_turn, _shell_points, _turn, curve_Ge, curved_B,
+                             curved_metric)
 # imported here by sg_constraints, sg_dehom, sg_nonlinear and the unit tests
 from opensg.sg_gamma import (_M3P_TIE, _M4P_TIE, _REF_NODES, _TYING_9, _mitc3p_bubble,  # noqa: F401
                              _shell_macro_rows, _shell_op_rows, _shell_tied_shear)
@@ -241,8 +243,8 @@ def _n_columns(U_gm, eps_esm, mode, H):
 # ---- msg: solid
 
 
-def _element_Ke_einsum(x_nd, dphi_dxi_qnp, W_q, C_ss):
-    """Element stiffness sum_q B^T C B detJ W, dofs node-major.
+def _element_Ke_einsum(x_nd, dphi_dxi_qnp, W_q, C_ss, phi_qn=None, kc=None):
+    """Element stiffness sum_q B^T C B detJ W, dofs node-major, the curved beam operator and weight with kc.
 
     Parameters
     ----------
@@ -254,6 +256,10 @@ def _element_Ke_einsum(x_nd, dphi_dxi_qnp, W_q, C_ss):
         Quadrature weights.
     C_ss : jax.Array, shape (6, 6)
         Element stiffness.
+    phi_qn : jax.Array, shape (Q, N), optional
+        Basis values, needed with kc.
+    kc : jax.Array, shape (3,), optional
+        Initial twist and curvatures of a 2-D beam SG (sg_gamma.curved_B), None prismatic.
 
     Returns
     -------
@@ -262,6 +268,11 @@ def _element_Ke_einsum(x_nd, dphi_dxi_qnp, W_q, C_ss):
     """
     dx_qn, dy_qn, dz_qn, det_J_q, _ = _grad_rows(x_nd, dphi_dxi_qnp)
     Q, N = dx_qn.shape
+    if kc is not None:
+        sqrtg_q = curved_metric(jnp.dot(phi_qn, x_nd), kc, x_nd.shape[1])
+        B_qsk = curved_B(None, dx_qn, dy_qn, dz_qn, phi_qn, kc, sqrtg_q)
+        CB_qsk = jnp.einsum("ij,qjn->qin", C_ss, B_qsk * (det_J_q * W_q * sqrtg_q)[:, None, None])
+        return jnp.einsum("qim,qin->mn", B_qsk, CB_qsk)
     z_qn = jnp.zeros_like(dx_qn)
     B_qsk = jnp.stack([jnp.stack([dx_qn, z_qn, z_qn], -1), jnp.stack([z_qn, dy_qn, z_qn], -1),
                        jnp.stack([z_qn, z_qn, dz_qn], -1), jnp.stack([z_qn, dz_qn, dy_qn], -1),
@@ -276,7 +287,7 @@ def _element_residual_single_case(
     u_nd: jnp.ndarray, x_nd: jnp.ndarray, dphi_dxi_qnp: jnp.ndarray,
     phi_qn: jnp.ndarray, W_q: jnp.ndarray, C_ss: jnp.ndarray,
     epsilon_bar: jnp.ndarray = jnp.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-    , trial=None, test=None
+    , trial=None, test=None, kc=None
 ):
     """Element residual int B_test^T C (B_trial u + epsilon_bar) dV for one strain column.
 
@@ -298,6 +309,8 @@ def _element_residual_single_case(
         Strain added at the quadrature points.
     trial, test : int, traced int or None
         Operator index of u and of the test function (_operator_rows).
+    kc : jax.Array, shape (3,), optional
+        Initial twist and curvatures of a 2-D beam SG (sg_gamma.curved_B), None prismatic.
 
     Returns
     -------
@@ -320,6 +333,13 @@ def _element_residual_single_case(
         dphi_dx_3D = dphi_dx_qnd
     dx, dy, dz = dphi_dx_3D[..., 0], dphi_dx_3D[..., 1], dphi_dx_3D[..., 2]
     dx_h, dy_h, dz_h = dx, dy, dz
+    if kc is not None:
+        sqrtg_q = curved_metric(jnp.dot(phi_qn, x_nd), kc, x_nd.shape[1])
+        eps_qs = jnp.einsum("qsk,k->qs", curved_B(trial, dx_h, dy_h, dz_h, phi_qn, kc, sqrtg_q),
+                            u_nd.reshape(-1)) + epsilon_bar
+        stress = jnp.einsum("ij, qj, q, q -> qi", C_ss, eps_qs, det_J_q * sqrtg_q, W_q)
+        return jnp.einsum("qsk,qs->k", curved_B(test, dx_h, dy_h, dz_h, phi_qn, kc, sqrtg_q),
+                          stress).reshape(N, 3)
     dx, dy, dz = _operator_rows(trial, dx_h, dy_h, dz_h, phi_qn)
     u_x, u_y, u_z = u_nd[:, 0], u_nd[:, 1], u_nd[:, 2]
     eps_xx, eps_yy, eps_zz = dx @ u_x, dy @ u_y, dz @ u_z
@@ -346,7 +366,7 @@ def calculate_RHS_and_Ke_batch_periodic(
     x_end: jnp.ndarray, dphi_dxi_qnp: jnp.ndarray, phi_qn: jnp.ndarray,
     W_q: jnp.ndarray, C_ess: jnp.ndarray, periodic_cells,
     u_g_flat: jnp.ndarray, n_model: int, n_sg: int
-    , ke: str = "einsum"
+    , ke: str = "einsum", kc=None
 ):
     """Assembled macro columns and element stiffness matrices of the solid fluctuation system.
 
@@ -372,6 +392,8 @@ def calculate_RHS_and_Ke_batch_periodic(
         SG dimension (static).
     ke : str
         "einsum" (B^T C B) | "jacfwd", how the element stiffness is formed (static).
+    kc : jax.Array, shape (3,), optional
+        Initial twist and curvatures of a 2-D beam SG, None prismatic.
 
     Returns
     -------
@@ -401,6 +423,8 @@ def calculate_RHS_and_Ke_batch_periodic(
                                                        u_g_flat, U=3)
     N = x_end.shape[1]
     U = 3
+    residual = (_element_residual_single_case if kc is None
+                else partial(_element_residual_single_case, kc=kc))
 
     def element_process_all_cases_and_Ke(u_nd, x_nd, C_ss):
         x_q = jnp.dot(phi_qn, x_nd)
@@ -423,7 +447,9 @@ def calculate_RHS_and_Ke_batch_periodic(
             Ge = (mask_ones_1d[None, :, :]
                   + mask_y2[None, :, :] * y2_q[:, None, None]
                   + mask_y3_1d[None, :, :] * y3_q[:, None, None])
-            run_cases = jax.vmap(_element_residual_single_case,
+            if kc is not None:
+                Ge = curve_Ge(Ge, curved_metric(x_q, kc, n_sg))
+            run_cases = jax.vmap(residual,
                                  in_axes=(None, None, None, None, None,
                                           None, 2))
 
@@ -433,13 +459,13 @@ def calculate_RHS_and_Ke_batch_periodic(
         def single_case_for_jac(u_flat):
             u_nd_t = u_flat.reshape(N, U)
             dummy_eps = jnp.zeros(6)
-            R_single = _element_residual_single_case(
+            R_single = residual(
                 u_nd_t, x_nd, dphi_dxi_qnp, phi_qn, W_q, C_ss, dummy_eps)
             return R_single.ravel()
 
         K_elem = jax.jacfwd(single_case_for_jac)(u_nd.ravel())
         if ke == "einsum":
-            K_elem = _element_Ke_einsum(x_nd, dphi_dxi_qnp, W_q, C_ss)
+            K_elem = _element_Ke_einsum(x_nd, dphi_dxi_qnp, W_q, C_ss, phi_qn, kc)
         return R_nodes_cases, K_elem
 
     batch_processor = jax.vmap(element_process_all_cases_and_Ke,
@@ -524,7 +550,7 @@ def _solid_omega(x_end, dphi_dxi_qnp, W_q, n_sg):
 @partial(jax.jit, static_argnames=['n_model', 'n_sg'])
 def compute_homogenized_constants(
     x_end: jnp.ndarray, dphi_dxi_qnp: jnp.ndarray, phi_qn: jnp.ndarray,
-    W_q: jnp.ndarray, C_ess: jnp.ndarray, n_model: int, n_sg: int
+    W_q: jnp.ndarray, C_ess: jnp.ndarray, n_model: int, n_sg: int, kc=None
 ):
     """Direct part of the homogenized matrix, D_bar = int Ge^T C Ge dV, and the SG measure.
 
@@ -544,6 +570,8 @@ def compute_homogenized_constants(
         1 beam, 2 plate, 3 solid (static).
     n_sg : int
         SG dimension (static).
+    kc : jax.Array, shape (3,), optional
+        Initial twist and curvatures of a 2-D beam SG, None prismatic.
 
     Returns
     -------
@@ -599,6 +627,9 @@ def compute_homogenized_constants(
             Ge = (mask_ones_1d[None, :, :]
                   + mask_y2[None, :, :] * y2_q[:, None, None]
                   + mask_y3_1d[None, :, :] * y3_q[:, None, None])
+            if kc is not None:
+                sqrtg_q = curved_metric(x_q, kc, n_sg)
+                Ge, dV_q = curve_Ge(Ge, sqrtg_q), dV_q * sqrtg_q
             D_elem = jnp.einsum('qji,jk,qkl,q->il', Ge, C_ss, Ge, dV_q)
         return D_elem
 
@@ -609,7 +640,7 @@ def compute_homogenized_constants(
 
 @partial(jax.jit, static_argnames=("n_unique", "n_model", "n_sg", "mode"))
 def _kernel_columns(x_end, dphi_dxi_qnp, phi_qn, W_q, C_ess, periodic_cells, U_gm, eps_esm, trial, test,
-                    n_unique, n_model, n_sg, mode):
+                    n_unique, n_model, n_sg, mode, kc=None):
     """Compiled body of kernel_columns.
 
     Parameters
@@ -624,6 +655,8 @@ def _kernel_columns(x_end, dphi_dxi_qnp, phi_qn, W_q, C_ess, periodic_cells, U_g
         Operator indices.
     mode : str
         "macro" | "elem" | "none" (static).
+    kc : jax.Array, shape (3,), optional
+        Initial twist and curvatures of a 2-D beam SG, None prismatic.
 
     Returns
     -------
@@ -637,15 +670,15 @@ def _kernel_columns(x_end, dphi_dxi_qnp, phi_qn, W_q, C_ess, periodic_cells, U_g
     def element(t):
         u_mn3, x_nd, C_ss, eps_m = t
         if mode == "macro":
-            eps_m = jnp.moveaxis(_macro_Ge(x_nd, phi_qn, n_model, n_sg), 2, 0)
+            eps_m = jnp.moveaxis(_macro_Ge(x_nd, phi_qn, n_model, n_sg, kc), 2, 0)
         u_ax, e_ax = 0, 0
         if u_mn3 is None:
             u_mn3, u_ax = jnp.zeros((N, 3), x_nd.dtype), None
         if eps_m is None:
             eps_m, e_ax = jnp.zeros(6, x_nd.dtype), None
         return jax.vmap(_element_residual_single_case,
-                        in_axes=(u_ax, None, None, None, None, None, e_ax, None, None), axis_size=m)(
-            u_mn3, x_nd, dphi_dxi_qnp, phi_qn, W_q, C_ss, eps_m, trial, test)
+                        in_axes=(u_ax, None, None, None, None, None, e_ax, None, None, None), axis_size=m)(
+            u_mn3, x_nd, dphi_dxi_qnp, phi_qn, W_q, C_ss, eps_m, trial, test, kc)
 
     chunk = max(1, int(slab_budget() / (int(W_q.shape[0]) * N * 3 * 8 * (m + 4))))
     R_emni = _slab_map(jax.vmap(element), (_gather(U_gm, periodic_cells, 3), x_end, C_ess, eps_ems), E, chunk)
@@ -654,7 +687,7 @@ def _kernel_columns(x_end, dphi_dxi_qnp, phi_qn, W_q, C_ess, periodic_cells, U_g
 
 def kernel_columns(x_end, dphi_dxi_qnp, phi_qn, W_q, C_ess, periodic_cells,
                    n_unique, n_model, n_sg, *, U=None, eps=None, trial="h",
-                   test="h"):
+                   test="h", kc=None):
     """Assembled columns sum_e int B_test^T C (B_trial u_e + eps) dV of a solid element batch, no pinned rows.
 
     Parameters
@@ -683,6 +716,8 @@ def kernel_columns(x_end, dphi_dxi_qnp, phi_qn, W_q, C_ess, periodic_cells,
         "macro" or strain columns per element.
     trial, test : str
         Operators "h" | "1" | "2".
+    kc : array_like, shape (3,), optional
+        Initial twist and curvatures of a 2-D beam SG, None prismatic.
 
     Returns
     -------
@@ -699,11 +734,12 @@ def kernel_columns(x_end, dphi_dxi_qnp, phi_qn, W_q, C_ess, periodic_cells,
                                                           x_end.dtype)
     return _kernel_columns(x_end, jnp.asarray(dphi_dxi_qnp), jnp.asarray(phi_qn), jnp.asarray(W_q),
                            jnp.asarray(C_ess), jnp.asarray(periodic_cells), U_gm, eps_esm, i_trial, i_test,
-                           n_unique=int(n_unique), n_model=int(n_model), n_sg=int(n_sg), mode=mode)
+                           n_unique=int(n_unique), n_model=int(n_model), n_sg=int(n_sg), mode=mode,
+                           kc=None if kc is None else jnp.asarray(kc, x_end.dtype))
 
 
 @partial(jax.jit, static_argnames=("n_model", "n_sg"))
-def element_tables(x_end, dphi_dxi_qnp, phi_qn, W_q, n_model, n_sg):
+def element_tables(x_end, dphi_dxi_qnp, phi_qn, W_q, n_model, n_sg, kc=None):
     """Physical gradients, macro strain maps and volume weights of every element.
 
     Parameters
@@ -720,6 +756,8 @@ def element_tables(x_end, dphi_dxi_qnp, phi_qn, W_q, n_model, n_sg):
         1 beam, 2 plate, 3 solid (static).
     n_sg : int
         SG dimension (static).
+    kc : jax.Array, shape (3,), optional
+        Initial twist and curvatures of a 2-D beam SG: curved Ge and the weight sqrt(g) dA, None prismatic.
 
     Returns
     -------
@@ -728,14 +766,16 @@ def element_tables(x_end, dphi_dxi_qnp, phi_qn, W_q, n_model, n_sg):
     """
     def one(x_nd):
         _, _, _, det_J_q, dphi_dx_qnd = _grad_rows(x_nd, dphi_dxi_qnp)
-        return (dphi_dx_qnd, _macro_Ge(x_nd, phi_qn, n_model, n_sg),
-                jnp.abs(det_J_q) * W_q)
+        dV_q = jnp.abs(det_J_q) * W_q
+        if kc is not None:
+            dV_q = dV_q * curved_metric(jnp.dot(phi_qn, x_nd), kc, n_sg)
+        return (dphi_dx_qnd, _macro_Ge(x_nd, phi_qn, n_model, n_sg, kc), dV_q)
     dphi_dx_eqnd, Ge_eqsh, dV_eq = jax.vmap(one)(x_end)
     return {"dphi_dx": dphi_dx_eqnd, "Ge": Ge_eqsh, "dV_q": dV_eq}
 
 
 def thermal_direct(x_end, dphi_dxi_qnp, phi_qn, W_q, C_ess, temp_ess, n_model,
-                   n_sg):
+                   n_sg, kc=None):
     """Direct thermal integrals Dea = sum int Ge^T C a dV and Daa = sum int a^T C a dV.
 
     Parameters
@@ -750,6 +790,8 @@ def thermal_direct(x_end, dphi_dxi_qnp, phi_qn, W_q, C_ess, temp_ess, n_model,
         1 beam, 2 plate, 3 solid.
     n_sg : int
         SG dimension.
+    kc : array_like, shape (3,), optional
+        Initial twist and curvatures of a 2-D beam SG, None prismatic.
 
     Returns
     -------
@@ -758,7 +800,7 @@ def thermal_direct(x_end, dphi_dxi_qnp, phi_qn, W_q, C_ess, temp_ess, n_model,
     """
     tab = element_tables(jnp.asarray(x_end), jnp.asarray(dphi_dxi_qnp),
                          jnp.asarray(phi_qn), jnp.asarray(W_q), int(n_model),
-                         int(n_sg))
+                         int(n_sg), None if kc is None else jnp.asarray(kc))
     a_es = jnp.asarray(temp_ess)
     Ca_es = jnp.einsum("eij,ej->ei", jnp.asarray(C_ess), a_es)
     Dea = jnp.einsum("eqip,ei,eq->p", tab["Ge"], Ca_es, tab["dV_q"])
@@ -766,7 +808,7 @@ def thermal_direct(x_end, dphi_dxi_qnp, phi_qn, W_q, C_ess, temp_ess, n_model,
     return Dea, Daa
 
 
-def solid_system(batches, periodic_cells, n_unique, C_ess, n_model, n_sg, hi):
+def solid_system(batches, periodic_cells, n_unique, C_ess, n_model, n_sg, hi, kc=None):
     """Fluctuation system of a solid-element SG: element stiffness, D_bar and macro columns.
 
     Parameters
@@ -785,26 +827,29 @@ def solid_system(batches, periodic_cells, n_unique, C_ess, n_model, n_sg, hi):
         SG dimension.
     hi : bool
         Higher quadrature (refined plate).
+    kc : array_like, shape (3,), optional
+        Initial twist and curvatures of a 2-D beam SG in the units of the batch coordinates, None prismatic.
 
     Returns
     -------
     dict
         ``batches`` (list), ``n`` (int), ``n_sg`` (int), ``J`` list of (J_euu (E_b, 3N, 3N), periodic_cells (E_b, N)),
-        ``D_bar`` (H, H), ``Dhe`` (n, H) or None.
+        ``D_bar`` (H, H), ``Dhe`` (n, H) or None, ``kc`` (3,) or None.
     """
-    S = dict(batches=batches, n=n_unique, n_sg=n_sg, J=[], D_bar=0.0, Dhe=None)
+    kc = None if kc is None else jnp.asarray(kc, float)
+    S = dict(batches=batches, n=n_unique, n_sg=n_sg, J=[], D_bar=0.0, Dhe=None, kc=kc)
     for b, periodic_cells_b in zip(batches, periodic_cells):
         if hi:
             b["phi_qn"], b["dphi_dxi_qnp"], b["W_q"] = fe_tables(n_sg, b["nn"], hi=True)
         b["periodic_cells"] = jnp.asarray(periodic_cells_b)
         b["C"] = jnp.zeros((len(b["idx"]), 6, 6)) if C_ess is None else C_ess[jnp.asarray(b["idx"])]
         D_bar_b, _ = compute_homogenized_constants(b["x_end"], b["dphi_dxi_qnp"], b["phi_qn"], b["W_q"], b["C"],
-                                                   n_model, n_sg)
+                                                   n_model, n_sg, kc)
         S["D_bar"] = S["D_bar"] + np.asarray(D_bar_b)
         if C_ess is not None:
             S["J"].append((calculate_RHS_and_Ke_batch_periodic(b["x_end"], b["dphi_dxi_qnp"], b["phi_qn"], b["W_q"],
                                                                b["C"], b["periodic_cells"], jnp.zeros(n_unique),
-                                                               n_model, n_sg)[1], periodic_cells_b))
+                                                               n_model, n_sg, kc=kc)[1], periodic_cells_b))
     if C_ess is not None:
         S["Dhe"] = system_columns(S, n_model, eps="macro")
     return S
@@ -836,7 +881,7 @@ def system_columns(S, n_model, U=None, eps=None, trial="h", test="h"):
         eps_b = eps if eps is None or isinstance(eps, str) else eps[b["idx"]]
         cols_gm = cols_gm + np.asarray(kernel_columns(b["x_end"], b["dphi_dxi_qnp"], b["phi_qn"], b["W_q"], b["C"],
                                                       b["periodic_cells"], S["n"], n_model, S["n_sg"], U=U,
-                                                      eps=eps_b, trial=trial, test=test))
+                                                      eps=eps_b, trial=trial, test=test, kc=S.get("kc")))
     return cols_gm
 
 
@@ -894,7 +939,8 @@ def thermal_columns(S, n_model, temp_ess):
     a_es = jnp.asarray(temp_ess) / a_ref
     return dict(a_ref=a_ref, Dha=system_columns(S, n_model, eps=a_es),
                 Dea=sum(np.asarray(thermal_direct(b["x_end"], b["dphi_dxi_qnp"], b["phi_qn"], b["W_q"], b["C"],
-                                                  a_es[b["idx"]], n_model, S["n_sg"])[0]) for b in S["batches"]))
+                                                  a_es[b["idx"]], n_model, S["n_sg"], S.get("kc"))[0])
+                        for b in S["batches"]))
 
 
 @jax.jit

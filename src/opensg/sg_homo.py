@@ -63,6 +63,49 @@ def msg_homo(yaml_path):
 
 # ---- msg: solid
 
+def beam_curvature(sg, n_model, refined, points=None):
+    """Initial twist and curvatures of a curved beam SG, None for a prismatic SG.
+
+    Parameters
+    ----------
+    sg : SG
+        SG of read_sg.
+    n_model : int
+        1 beam, 2 plate, 3 solid.
+    refined : int
+        0 classical, 1 refined.
+    points : array, shape (V, 2), optional
+        Section nodes (x2, x3), checked for sqrt(g) > 0.
+
+    Returns
+    -------
+    numpy.ndarray, shape (3,), or None
+        k1 k2 k3 in the input units, None when the yaml gives no curvature or zeros.
+
+    Raises
+    ------
+    InputError
+        A curvature on an SG other than a 2-D msg: solid beam SG, with the refined model, with a twist k1, or a
+        center of curvature inside the section (sqrt(g) <= 0 at a node).
+    """
+    k = sg.curvature
+    if not np.any(k):
+        return None
+    if sg.msg != "solid" or n_model != 1 or int(sg.dim or 0) != 2:
+        raise InputError("curvature is read on a 2-D beam SG (msg: solid, n_model: 1, the section in the (x2, x3) "
+                         "plane), the yaml gives msg %r, n_model %r, a %s-D SG" % (sg.msg, n_model, sg.dim))
+    if refined:
+        raise InputError("an initially curved beam SG runs the classical model for now: give refined: 0")
+    if k[0]:
+        raise InputError("an initial twist k1 is not implemented yet: give curvature: [0, k2, k3]")
+    if points is not None:
+        sqrtg_v = 1.0 - np.asarray(points)[:, 0] * k[2] + np.asarray(points)[:, 1] * k[1]
+        if sqrtg_v.min() <= 0.0:
+            raise InputError("curvature %s puts the center of curvature inside the section (1 - x2 k3 + x3 k2 = %g "
+                             "at a node): the radius must exceed the section extent" % (list(k), sqrtg_v.min()))
+    return k
+
+
 def homo_solid(sg, n_model, refined, solver):
     """Constitutive law of a solid SG (msg: solid), periodic or with an aperiodic x1 pair.
 
@@ -90,6 +133,8 @@ def homo_solid(sg, n_model, refined, solver):
         An aperiodic SG asks for thermal, conductivity or the refined plate law.
     MeshError
         The SG is aperiodic along another pair than x1.
+    InputError
+        A curvature that beam_curvature refuses.
     """
     n_sg = int(sg.dim)
     with stage("reading and materials"):
@@ -104,18 +149,22 @@ def homo_solid(sg, n_model, refined, solver):
                                     mesh_axes=_BEAM_AXES if beam3 else None, verbose=bool(axes))
     L = float(np.ptp(points, axis=0).max()) or 1.0
     pts_vd = points / L
+    k_curv = beam_curvature(sg, n_model, refined, points)      # the solve takes k L, as it takes x / L
     with stage("mesh tables"):
         batches = build_batches(sg.cells, pts_vd, n_sg)
     with stage("periodicity"):
         periodic_cells, dof_map, n, _, _ = periodic_remap(points, [np.asarray(b["cells"], np.int64) for b in batches],
                                                           n_model, report=report)
     with stage("assembly"):
-        system = solid_system(batches, periodic_cells, n, C_ess, n_model, n_sg, n_model == 2 and refined == 1)
+        system = solid_system(batches, periodic_cells, n, C_ess, n_model, n_sg, n_model == 2 and refined == 1,
+                              None if k_curv is None else k_curv * L)
     omega = sg_measure(points, axes)
     if n_model == 3 and sg.omega is not None:
         omega = float(sg.omega)
     with stage("mass"):
-        res = dict(periodicity=report, mass=mass_law(n_model, omega, sg, points, sg.cells))
+        res = dict(periodicity=report, mass=mass_law(n_model, omega, sg, points, sg.cells, kc=k_curv))
+    if k_curv is not None:
+        res["curvature"] = k_curv
     omega = omega / L ** len(axes)
     open_pairs = [a for a, rep in report.items() if rep["decision"] == "aperiodic"]
     if open_pairs and (temp_ess is not None or k_ess is not None):
@@ -251,6 +300,8 @@ def homo_shell(sg, n_model, refined, solver):
     MeshError
         An element type the shell route does not take, or an SG of the solid model that is not periodic.
     """
+    if np.any(sg.curvature):
+        raise InputError("curvature is read on a msg: solid 2-D beam SG only, not on a msg: shell SG yet")
     ref = sg.reference
     if not 0.0 <= ref <= 1.0:
         raise InputError("reference is a number from 0 (OML) to 1 (IML), the yaml gives %r" % ref)

@@ -763,7 +763,7 @@ def _mass_tables(k_dim, n_node, cells):
     return phi_qn, dphi_dxi_qnp, W_q, np.asarray(to_basix_order(jnp.asarray(cells), k_dim, n_node))
 
 
-def mass_law(n_model, omega, sg, points_vd, cells, normal_ed=None, sec_e=None, ref=0.0):
+def mass_law(n_model, omega, sg, points_vd, cells, normal_ed=None, sec_e=None, ref=0.0, kc=None):
     """Mass matrix and mass properties of the SG.
 
     Parameters
@@ -784,6 +784,9 @@ def mass_law(n_model, omega, sg, points_vd, cells, normal_ed=None, sec_e=None, r
         Shell section of each element.
     ref : float
         Shell wall reference, 0 OML, 0.5 mid-surface, 1 IML.
+    kc : array, shape (3,), optional
+        Initial curvatures k1 k2 k3 of a 2-D beam SG: the weight sqrt(g) dA = (1 - x2 k3 + x3 k2) dA, per unit
+        length of the reference line.
 
     Returns
     -------
@@ -820,6 +823,8 @@ def mass_law(n_model, omega, sg, points_vd, cells, normal_ed=None, sec_e=None, r
         x_eqd = np.einsum("qn,end->eqd", phi_qn, x_end)
         if normal_ed is None:
             pts, wts = [x_eqd], [rho_e[idx_e, None] * dA_eq]
+            if kc is not None:
+                wts = [wts[0] * (1.0 - x_eqd[..., -2] * kc[2] + x_eqd[..., -1] * kc[1])]
         else:
             n_ed, s_e, pts, wts = np.asarray(normal_ed, float)[idx_e], np.asarray(sec_e)[idx_e], [], []
             if k_dim == 2:                                  # surface: the normal at each point, on the side of e3

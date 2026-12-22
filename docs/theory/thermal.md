@@ -31,6 +31,11 @@ OpenSG reports.
 | plate | the thermal resultants $N^T$, $M^T$ per unit temperature (Yu 2025, Sec. 5.4.5) and the thermal strains $\bar C^{-1}\beta$, with zero shear entries for Reissner-Mindlin |
 | beam | $F_1^T, M_1^T, M_2^T, M_3^T$ and the thermal strains, with zero shear entries for Timoshenko |
 
+On an initially curved beam section ({doc}`beam`) the same columns use the curved $\Gamma_\varepsilon$, $\Gamma_R$
+and the weight $\sqrt{g}\,dA$. A homogeneous section with a uniform $\alpha$ in the beam frame is then stress free,
+with the thermal strains $[\alpha_{11} - k_3 \alpha_{22} \bar x_2,\ 0,\ 0,\ k_3(\alpha_{11} - \alpha_{22})]$ per unit
+temperature for $k_2 = 0$ ($\bar x_2$ the area centroid), the test of `tests/unit/test_curvature.py`.
+
 Implementation: `sg_assembly.thermal_columns`, `sg_constitutive.thermal_entries`,
 `sg_constitutive.thermal_reciprocity`.
 
